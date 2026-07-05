@@ -1,0 +1,18 @@
+# --- ArchGuard dependencies ---
+#
+# Note on duckduckgo-search: the maintainer froze that package and renamed
+# it to `ddgs` in mid-2025. `duckduckgo-search` no longer receives DDG
+# anti-bot fixes, so it will quietly degrade over time. We install `ddgs`
+# instead (drop-in compatible, same DDGS class / result shape) - see
+# tools.py for the import shim that also falls back to the old name.
+#
+# Note on smolagents[openai]: we use OpenAIServerModel to talk to Ollama's
+# OpenAI-compatible endpoint. That model class lazily imports the `openai`
+# package, so we need the `openai` extra installed or you'll get a
+# ModuleNotFoundError at runtime.
+
+fastapi
+uvicorn[standard]
+smolagents[openai]
+ddgs
+requests
