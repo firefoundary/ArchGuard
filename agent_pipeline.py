@@ -45,7 +45,7 @@ import logging
  
 from smolagents import OpenAIServerModel, ToolCallingAgent
  
-from tools import search_arch_ecosystem
+from tools import read_config_file, run_diagnostic_check, search_arch_ecosystem
  
 logger = logging.getLogger("archguard.agent_pipeline")
  
@@ -59,6 +59,45 @@ OLLAMA_MODEL_ID = "qwen2.5-coder:7b"
 # `openai` client library smolagents uses underneath still requires a
 # non-empty string to be present, or it'll refuse to construct a client.
 DUMMY_API_KEY = "ollama"
+ 
+# Keyword heuristic for "impactful" packages worth actually spending a web
+# search on. This is deliberately plain Python, not LLM judgment: testing
+# showed a 7B local model reliably ignores "use good judgment to skip minor
+# packages" once the list gets long - it looped through searching every
+# single package individually (matugen-bin, pinta, pacseek, ...) and
+# exhausted max_steps before ever reaching final_answer. A deterministic
+# filter guarantees the agent only ever sees a short, pre-narrowed list,
+# regardless of how disciplined the model tries to be on any given run.
+# Extend this list as you find categories of packages you care about.
+_IMPACTFUL_PACKAGE_KEYWORDS = (
+    "linux", "nvidia", "mesa", "vulkan", "amdgpu", "xf86-video",
+    "plasma", "kde", "gnome", "hyprland", "sway", "kwin", "wayland",
+    "systemd", "grub", "mkinitcpio", "efibootmgr", "glibc", "gcc-libs",
+    "pipewire", "wireplumber", "xorg-server", "pacman", "openssl",
+)
+ 
+# Hard cap regardless of how many packages match the keyword list above -
+# keeps the map-phase prompt bounded even in a worst-case matching run.
+MAX_PACKAGES_TO_RESEARCH = 12
+ 
+ 
+def _filter_impactful_packages(package_names: list[str]) -> tuple[list[str], int]:
+    """
+    Deterministically narrow a (possibly huge) update list down to the
+    packages worth spending a web search on, instead of asking the LLM
+    to apply that judgment itself over a long list.
+ 
+    Returns (filtered_names, skipped_count) - skipped_count is reported
+    back to the user in the final briefing so "we didn't check X" is
+    visible rather than silent.
+    """
+    matched = [
+        name for name in package_names
+        if any(keyword in name.lower() for keyword in _IMPACTFUL_PACKAGE_KEYWORDS)
+    ]
+    filtered = matched[:MAX_PACKAGES_TO_RESEARCH]
+    skipped_count = len(package_names) - len(filtered)
+    return filtered, skipped_count
  
  
 def _build_model() -> OpenAIServerModel:
@@ -89,7 +128,26 @@ def _map_phase_check(
     # "old -> new" version strings, which add tokens without adding
     # much the LLM needs to decide what's worth searching for.
     package_names = [line.split()[0] for line in updates if line.strip()]
-    package_list_str = ", ".join(package_names)
+ 
+    # Deterministic filtering BEFORE the LLM ever sees this list - see
+    # _filter_impactful_packages' docstring for why this replaced asking
+    # the model to self-filter.
+    filtered_names, skipped_count = _filter_impactful_packages(package_names)
+ 
+    if not filtered_names:
+        return (
+            f"{len(package_names)} {ecosystem_label} packages pending, but "
+            f"none matched the impactful-package heuristic (kernel/GPU/"
+            f"desktop-environment/bootloader/systemd) - treating as routine, "
+            f"no web research performed."
+        )
+ 
+    package_list_str = ", ".join(filtered_names)
+    skipped_note = (
+        f" ({skipped_count} other pending {ecosystem_label} packages were "
+        f"skipped as routine/minor and not individually checked.)"
+        if skipped_count > 0 else ""
+    )
  
     agent = ToolCallingAgent(
         tools=[search_arch_ecosystem],
@@ -102,18 +160,21 @@ def _map_phase_check(
         max_steps=6,
     )
  
-    domain_hint = " or ".join(domains)
+    primary_domain = domains[0]
+    secondary_domain = domains[1] if len(domains) > 1 else domains[0]
     task = (
-        f"The following {ecosystem_label} packages are pending an update: "
-        f"{package_list_str}.\n"
-        f"Use the search_arch_ecosystem tool (searching {domain_hint}) to "
-        f"check whether any of these specific packages have recent reports "
-        f"of breakage, regressions, or required manual intervention. Only "
-        f"search for packages that sound likely to be impactful (kernel, "
-        f"GPU drivers, desktop environment, bootloader, systemd) - don't "
-        f"search every single package if there are many minor ones. "
-        f"Finish with a short plain-text summary: which packages (if any) "
-        f"look risky, and why, citing what you found."
+        f"These {ecosystem_label} packages are pending an update and have "
+        f"ALREADY been pre-filtered as worth checking (kernel, GPU drivers, "
+        f"desktop environment, bootloader, or systemd components): "
+        f"{package_list_str}.{skipped_note}\n"
+        f"For each package, call search_arch_ecosystem to check for recent "
+        f"breakage or regression reports. IMPORTANT: domain must be exactly "
+        f"ONE plain string per call, never a list. Call the tool with "
+        f'domain="{primary_domain}" first for each package; only also try '
+        f'domain="{secondary_domain}" for a package if the first search '
+        f"found nothing useful. Once you've checked all the packages above, "
+        f"call final_answer with a short plain-text summary: which packages "
+        f"(if any) look risky, and why, citing what you found."
     )
  
     try:
@@ -224,4 +285,68 @@ def run_update_safety_check(system_state: dict) -> str:
  
     # --- REDUCE PHASE ---
     return _reduce_phase(model, core_report, aur_report, flatpak_updates)
+ 
+ 
+def run_system_diagnostics(user_query: str) -> str:
+    """
+    Second entry point (alongside run_update_safety_check), called by
+    server.py for free-form "what's wrong with my system / why is X
+    broken / check my config" style questions rather than the update
+    workflow above.
+ 
+    This is a single ToolCallingAgent with the three READ-ONLY tools:
+    read_config_file, run_diagnostic_check, and search_arch_ecosystem.
+    No map/reduce split here - unlike the update check, this isn't
+    naturally decomposable into independent per-ecosystem chunks, and
+    a single focused question rarely needs as much context as scanning
+    every pending update does. All three tools are non-mutating by
+    construction, so this agent never needs the rofi permission gate -
+    that gate is reserved for a future tool that can actually change
+    system state, which doesn't exist yet.
+    """
+    try:
+        model = _build_model()
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Could not initialize Ollama model: %s", exc)
+        return (
+            "ArchGuard couldn't set up a connection to the local Ollama "
+            f"instance at {OLLAMA_BASE_URL}. Is Ollama running (`ollama "
+            f"serve`) and is `{OLLAMA_MODEL_ID}` pulled? "
+            f"(`ollama pull {OLLAMA_MODEL_ID}`)"
+        )
+ 
+    agent = ToolCallingAgent(
+        tools=[read_config_file, run_diagnostic_check, search_arch_ecosystem],
+        model=model,
+        # A bit more headroom than the map phase: diagnosing something
+        # concrete may reasonably take "read a config, run a check,
+        # maybe search for the error message" - 3-4 tool calls plus the
+        # final answer.
+        max_steps=8,
+    )
+ 
+    task = (
+        "You are ArchGuard's diagnostic assistant for an Arch Linux + "
+        "Hyprland/Quickshell desktop. The user asked:\n\n"
+        f'"{user_query}"\n\n'
+        "Use read_config_file and run_diagnostic_check to gather real "
+        "evidence from this specific machine before answering - don't "
+        "guess or answer generically. If a diagnostic reports specific "
+        "file:line locations for an error, include them exactly. If "
+        "your on-system findings don't fully explain the issue, you may "
+        "use search_arch_ecosystem (bbs.archlinux.org or "
+        "reddit.com/r/archlinux) to check for known reports. Finish "
+        "with a concise plain-text answer: what's wrong (if anything), "
+        "which file/line/unit is implicated, and what the user should "
+        "check or fix next. You cannot run anything that changes system "
+        "state - if a real fix requires that, say so explicitly instead "
+        "of pretending to have done it."
+    )
+ 
+    try:
+        result = agent.run(task)
+        return str(result)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Diagnostic agent failed: %s", exc)
+        return f"ArchGuard hit an internal error while diagnosing this: {exc}"
  
